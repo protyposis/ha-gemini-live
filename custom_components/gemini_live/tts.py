@@ -1,10 +1,9 @@
 """Text-to-Speech platform for Gemini Live."""
 
-import asyncio
 import io
 import logging
 from collections.abc import AsyncGenerator
-from contextlib import aclosing, suppress
+from contextlib import aclosing
 from typing import Any
 import wave
 
@@ -30,6 +29,7 @@ from .const import (
     GEMINI_TURN_STORE_KEY,
     PROVIDER_GEMINI,
     PROVIDER_OPENAI,
+    PROVIDER_OPENAI_LIVE,
     PROVIDER_QWEN,
     PROVIDER_QWEN_CN,
     PROVIDER_NOVA,
@@ -81,6 +81,7 @@ async def async_setup_entry(
     provider = config.get(CONF_PROVIDER, PROVIDER_GEMINI)
     entity_class = {
         PROVIDER_OPENAI: GPTRealtimeTTS,
+        PROVIDER_OPENAI_LIVE: GPTLiveTTS,
         PROVIDER_QWEN: QwenRealtimeTTS,
         PROVIDER_QWEN_CN: QwenChinaTTS,
         PROVIDER_NOVA: NovaBedrockTTS,
@@ -159,19 +160,20 @@ class GeminiLiveTTS(TextToSpeechEntity):
         """Retrieve the cached audio response from hass.data."""
         entry_data = self.hass.data[self.integration_domain][self.entry.entry_id]
         audio = entry_data[self.turn_store_key].take_audio(message)
+        preferred_rate = _preferred_rate(options or {}) or _preferred_rate(self.default_options)
         _LOGGER.warning(
             "TTS: async_get_tts_audio called | message=%r | matched_audio=%s",
             message[:80] if message else "(none)",
             len(audio) if isinstance(audio, bytes) else type(audio).__name__,
         )
         if isinstance(audio, bytes):
-            return "wav", _playback_wav(audio, _preferred_rate(options or {}))
+            return "wav", _playback_wav(audio, preferred_rate)
 
         _LOGGER.debug(
             "TTS: No cached audio found; returning silence so the pipeline can finish."
         )
 
-        return "wav", _playback_wav(self._get_dummy_wav(), _preferred_rate(options or {}))
+        return "wav", _playback_wav(self._get_dummy_wav(), preferred_rate)
 
     async def async_stream_tts_audio(
         self,
@@ -179,7 +181,7 @@ class GeminiLiveTTS(TextToSpeechEntity):
     ) -> TTSAudioResponse:
         """Stream the live model's native audio response as it arrives."""
         options = getattr(request, "options", None) or {}
-        preferred_rate = _preferred_rate(options)
+        preferred_rate = _preferred_rate(options) or _preferred_rate(self.default_options)
         if self._support_barge_in:
             native_options = {
                 ATTR_PREFERRED_FORMAT: "wav",
@@ -194,26 +196,12 @@ class GeminiLiveTTS(TextToSpeechEntity):
                     )
         entry_data = self.hass.data[self.integration_domain][self.entry.entry_id]
         turn_store = entry_data[self.turn_store_key]
-        try:
-            initial_text = await anext(request.message_gen)
-        except StopAsyncIteration:
-            initial_text = ""
-
-        audio = turn_store.take_streaming_audio(initial_text)
-        message = initial_text
-
-        if audio is None:
-            message += "".join([chunk async for chunk in request.message_gen])
-            audio = turn_store.take_audio(message)
+        message = "".join([chunk async for chunk in request.message_gen])
+        audio = turn_store.take_audio(message)
 
         async def data_gen() -> AsyncGenerator[bytes]:
             if isinstance(audio, AudioStream):
 
-                async def drain_message_stream() -> None:
-                    async for _chunk in request.message_gen:
-                        pass
-
-                drain_task = asyncio.create_task(drain_message_stream())
                 unsubscribe_interrupt = None
                 if (
                     self._support_barge_in
@@ -239,9 +227,6 @@ class GeminiLiveTTS(TextToSpeechEntity):
                 finally:
                     if unsubscribe_interrupt is not None:
                         unsubscribe_interrupt()
-                    drain_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await drain_task
                 return
             buffered_audio = _playback_wav(audio or self._get_dummy_wav(), preferred_rate)
             if self._support_barge_in:
@@ -271,6 +256,22 @@ class GPTRealtimeTTS(GeminiLiveTTS):
     """Play native audio produced by the GPT Realtime turn."""
 
     integration_name = "GPT Realtime"
+
+
+class GPTLiveTTS(GeminiLiveTTS):
+    """Play native audio produced by the GPT Live turn."""
+
+    integration_name = "GPT Live"
+
+    @property
+    def supported_options(self) -> list[str]:
+        """Choose the PCM rate here; let Core handle other format conversions."""
+        return [ATTR_PREFERRED_SAMPLE_RATE]
+
+    @property
+    def default_options(self) -> dict[str, Any]:
+        """Default to the standard ESPHome speaker rate."""
+        return {ATTR_PREFERRED_SAMPLE_RATE: 16000}
 
 
 class QwenRealtimeTTS(GeminiLiveTTS):
